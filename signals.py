@@ -18,6 +18,12 @@ messages you when TP or SL is hit, and sends no new alert for THAT PAIR until th
 trade has finished. The other pair keeps being watched. Open trades are remembered
 in state.json, which the workflow saves.
 
+Trend reversal: while a trade is open, if the trend line AND the EMAs both turn
+against it, you get one warning for that trade.
+
+Weekend summary: on Saturday (UTC) you get one message with the week's finished
+trades: how many, how many won (TP) and how many lost (SL).
+
 MIN_CHECKS = 1 -> any single check can trigger an alert (most alerts)
 MIN_CHECKS = 2 -> two checks must agree
 MIN_CHECKS = 3 -> all three must agree (fewest alerts)
@@ -27,7 +33,9 @@ Secrets (set in GitHub, never written in this file):
 """
 import json
 import os
+import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -89,9 +97,11 @@ def load_state():
             state = json.load(f)
         if not isinstance(state.get("open"), dict) or "pair" in state["open"]:
             state["open"] = {}
+        state.setdefault("history", [])
+        state.setdefault("last_summary", None)
         return state
     except (OSError, ValueError):
-        return {"open": {}}
+        return {"open": {}, "history": [], "last_summary": None}
 
 
 def save_state(state):
@@ -117,6 +127,18 @@ def trade_result(trade, candles, now):
     if now - opened_at > timedelta(hours=MAX_HOURS_OPEN):
         return "EXPIRED"
     return None
+
+
+def trend_reversed(trade, candles, pip):
+    """True when the trend line AND the EMAs both point against the trade."""
+    if len(candles) < max(SLOW_MA + 2, TREND_LOOKBACK + 1):
+        return False
+    closes = [c[4] for c in candles]
+    slope_pips = trend_slope(closes) / pip
+    fast, slow = ema_values(closes, FAST_MA)[-1], ema_values(closes, SLOW_MA)[-1]
+    if trade["side"] == "buy":
+        return slope_pips <= -TREND_MIN_SLOPE_PIPS and fast < slow
+    return slope_pips >= TREND_MIN_SLOPE_PIPS and fast > slow
 
 
 # ---------- The three checks ----------
@@ -195,10 +217,23 @@ def decide(candles, pip, min_checks=None):
 # ---------- Telegram ----------
 
 def send(text):
+    """Send a Telegram message. Numbers wrapped in <code>...</code> show in monospace,
+    and tapping them in Telegram copies them."""
     token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
-    body = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
-    with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data=body, timeout=20) as r:
-        r.read()
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
+    def post(fields):
+        body = urllib.parse.urlencode(fields).encode()
+        with urllib.request.urlopen(url, data=body, timeout=20) as r:
+            r.read()
+
+    try:
+        post({"chat_id": chat, "text": text, "parse_mode": "HTML"})
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        # formatting was rejected: send the same message as plain text
+        post({"chat_id": chat, "text": re.sub(r"</?code>", "", text)})
 
 
 def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
@@ -210,17 +245,14 @@ def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
     tp = close + sign * TAKE_PROFIT_PIPS * pip
     icon = "🟢 BUY" if side == "buy" else "🔴 SELL"
     agree = sum(1 for v in votes.values() if v == side)
-    mark = {k: ("✓" if v == side else "✗") for k, v in votes.items()}
     return (
-        f"{icon} {pair} ({agree} of 3 checks)\n"
+        f"{icon} {pair}\n"
+        f"({agree} of 3 checks)\n"
         f"15m candle closed {closed_at:%H:%M} UTC\n"
-        f"Entry about {close:.{dec}f} (use the live price)\n"
-        f"Stop-loss {sl:.{dec}f} ({STOP_LOSS_PIPS} pips)\n"
-        f"Take-profit {tp:.{dec}f} ({TAKE_PROFIT_PIPS} pips)\n"
-        f"Size {LOTS} lots\n"
-        f"EMA cross {mark['crossover']} | Trend line {mark['trend']} ({slope_pips:+.2f} pips/candle) | "
-        f"Candle {mark['candle']} (body {ratio:.0%})\n"
-        f"I'll message you when TP or SL is hit. No new {pair} alerts until then."
+        f"Entry about {close:.{dec}f}\n"
+        f"Stop-loss <code>{sl:.{dec}f}</code> ({STOP_LOSS_PIPS} pips)\n"
+        f"Take-profit <code>{tp:.{dec}f}</code> ({TAKE_PROFIT_PIPS} pips)\n"
+        f"Ephraim I will message you when it touches the TP or SL"
     )
 
 
@@ -235,10 +267,34 @@ def build_result_message(trade, result):
         head = f"⏹ {pair} {side} reached neither TP nor SL in {MAX_HOURS_OPEN} hours - no longer tracking it"
     return (
         f"{head}\n"
-        f"Entry {trade['entry']:.{dec}f} | SL {trade['sl']:.{dec}f} | TP {trade['tp']:.{dec}f}\n"
+        f"Entry <code>{trade['entry']:.{dec}f}</code> | SL <code>{trade['sl']:.{dec}f}</code> | TP <code>{trade['tp']:.{dec}f}</code>\n"
         f"Based on the alert's prices and 15m candles, so your real fills may differ. "
         f"New {pair} alerts are open again."
     )
+
+
+def build_reversal_message(trade):
+    return (
+        f"⚠️ Trend reversal on {trade['pair']}\n"
+        f"The trend line and the EMAs now both point against your {trade['side'].upper()}.\n"
+        f"Worth checking your trade. I'm still tracking its TP and SL."
+    )
+
+
+def build_weekly_message(history, week_start, still_open):
+    done = [h for h in history if datetime.fromisoformat(h["closed_at"]) >= week_start]
+    won = sum(1 for h in done if h["result"] == "TP")
+    lost = sum(1 for h in done if h["result"] == "SL")
+    expired = len(done) - won - lost
+    lines = ["📊 Weekly summary",
+             f"Trades finished: {len(done)}",
+             f"Won (TP): {won}",
+             f"Lost (SL): {lost}"]
+    if expired:
+        lines.append(f"Expired (no TP or SL): {expired}")
+    if still_open:
+        lines.append(f"Still open: {still_open}")
+    return "\n".join(lines)
 
 
 def main():
@@ -263,11 +319,21 @@ def main():
             if trade:
                 result = trade_result(trade, candles, now)
                 if not result:
-                    print(f"{pair}: tracking the open {trade['side']} - no TP or SL yet")
+                    fresh = bool(candles) and now - (candles[-1][0] + timedelta(minutes=INTERVAL_MIN)) <= timedelta(minutes=MAX_AGE_MIN)
+                    if fresh and not trade.get("warned") and trend_reversed(trade, candles, pip_size(pair)):
+                        send(build_reversal_message(trade))
+                        trade["warned"] = True
+                        changed = True
+                        print(f"{pair}: sent a trend reversal warning")
+                    else:
+                        print(f"{pair}: tracking the open {trade['side']} - no TP or SL yet")
                     continue  # no new alerts for this pair until it finishes
                 send(build_result_message(trade, result))
                 print(f"{pair}: {result} - trade finished")
                 del open_trades[pair]
+                keep_from = now - timedelta(days=28)
+                state["history"] = [h for h in state["history"] if datetime.fromisoformat(h["closed_at"]) >= keep_from]
+                state["history"].append({"pair": pair, "side": trade["side"], "result": result, "closed_at": now.isoformat()})
                 changed = True
 
             # 2) look for a new setup on this pair
@@ -300,6 +366,20 @@ def main():
         except Exception as e:
             print(f"{pair}: error - {e}")
             errors += 1
+
+    # weekend summary: once, on Saturday or Sunday (UTC)
+    if now.weekday() >= 5:
+        week_id = "%d-W%02d" % now.isocalendar()[:2]
+        if state.get("last_summary") != week_id:
+            try:
+                week_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+                send(build_weekly_message(state["history"], week_start, len(open_trades)))
+                state["last_summary"] = week_id
+                changed = True
+                print("Sent the weekend summary")
+            except Exception as e:
+                print(f"Weekend summary error - {e}")
+                errors += 1
 
     if changed:
         save_state(state)
