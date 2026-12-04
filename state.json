@@ -1,23 +1,19 @@
 {
- "open": {
-  "GBPUSD": {
+ "open": {},
+ "history": [
+  {
    "pair": "GBPUSD",
    "side": "sell",
-   "entry": 1.29573,
-   "sl": 1.29773,
-   "tp": 1.29173,
-   "opened_at": "2026-12-04T05:15:00+00:00"
+   "result": "MANUAL",
+   "closed_at": "2026-12-04T13:40:39.546659+00:00"
   },
-  "EURUSD": {
+  {
    "pair": "EURUSD",
    "side": "sell",
-   "entry": 1.08118,
-   "sl": 1.08318,
-   "tp": 1.07718,
-   "opened_at": "2026-12-04T05:15:00+00:00"
+   "result": "MANUAL",
+   "closed_at": "2026-12-04T13:40:39.546659+00:00"
   }
- },
- "history": [],
+ ],
  "last_summary": null,
- "tg_offset": 21831078
+ "tg_offset": 21831079
 }
