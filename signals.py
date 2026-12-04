@@ -24,9 +24,16 @@ against it, you get one warning for that trade.
 Weekend summary: on Saturday (UTC) you get one message with the week's finished
 trades: how many, how many won (TP) and how many lost (SL).
 
-MIN_CHECKS = 1 -> any single check can trigger an alert (most alerts)
-MIN_CHECKS = 2 -> two checks must agree
-MIN_CHECKS = 3 -> all three must agree (fewest alerts)
+"Close all trades" button: a button sits at the bottom of your Telegram chat. After
+you close your trades in MT5, tap it. On its next check (within about 15 minutes)
+the bot stops tracking its open trades and goes back to looking for new setups.
+The button does NOT close anything in MT5 - you close your real trades yourself.
+
+Numbers you may want to change (stop-loss pips, take-profit pips, how many checks
+must agree) live in settings.json - edit that small file, not this one:
+  min_checks 1 -> any single check can trigger an alert (most alerts)
+  min_checks 2 -> two checks must agree
+  min_checks 3 -> all three must agree (fewest alerts)
 
 Secrets (set in GitHub, never written in this file):
     TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -40,15 +47,43 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+
+
+def load_settings():
+    """Read settings.json (next to this file). Falls back to the defaults below,
+    and says so in the log, if the file is missing or has a mistake."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+    defaults = {"stop_loss_pips": 10, "take_profit_pips": 20, "min_checks": 1}
+    try:
+        with open(path) as f:
+            user = json.load(f)
+        merged = {**defaults, **user}
+        if not (merged["stop_loss_pips"] > 0 and merged["take_profit_pips"] > 0 and merged["min_checks"] in (1, 2, 3)):
+            raise ValueError("stop_loss_pips and take_profit_pips must be above 0, min_checks must be 1, 2 or 3")
+    except FileNotFoundError:
+        print("settings.json not found - using the default settings")
+        return defaults
+    except Exception as e:
+        print(f"WARNING: settings.json has a problem ({e}) - using the default settings")
+        return defaults
+    return merged
+
+
+def _num(x):
+    return int(x) if float(x) == int(float(x)) else float(x)
+
+
+SETTINGS = load_settings()
+
 PAIRS = ["GBPUSD", "EURUSD"]          # GBPUSD first (main pair)
-MIN_CHECKS = 1                        # how many of the 3 checks must agree (1, 2 or 3)
+MIN_CHECKS = int(SETTINGS["min_checks"])   # how many of the 3 checks must agree
 INTERVAL_MIN = 15
 FAST_MA, SLOW_MA = 10, 30
 TREND_LOOKBACK = 100
 TREND_MIN_SLOPE_PIPS = 0.1            # trend line must slope at least this much
 CANDLE_MIN_BODY_RATIO = 0.5           # signal candle body: at least half of its range...
 CANDLE_MIN_BODY_PIPS = 1.0            # ...and at least this many pips
-STOP_LOSS_PIPS, TAKE_PROFIT_PIPS = 20, 40
+STOP_LOSS_PIPS, TAKE_PROFIT_PIPS = _num(SETTINGS["stop_loss_pips"]), _num(SETTINGS["take_profit_pips"])
 LOTS = 0.01
 MAX_AGE_MIN = 14                      # only alert on a candle that just closed
 MAX_HOURS_OPEN = 48                   # stop tracking a trade that hit neither TP nor SL
@@ -99,9 +134,17 @@ def load_state():
             state["open"] = {}
         state.setdefault("history", [])
         state.setdefault("last_summary", None)
+        state.setdefault("tg_offset", None)
         return state
     except (OSError, ValueError):
-        return {"open": {}, "history": [], "last_summary": None}
+        return {"open": {}, "history": [], "last_summary": None, "tg_offset": None}
+
+
+def record_finish(state, pair, side, result, now):
+    """Remember a finished trade (TP, SL, EXPIRED or MANUAL) for the weekend summary."""
+    keep_from = now - timedelta(days=28)
+    state["history"] = [h for h in state["history"] if datetime.fromisoformat(h["closed_at"]) >= keep_from]
+    state["history"].append({"pair": pair, "side": side, "result": result, "closed_at": now.isoformat()})
 
 
 def save_state(state):
@@ -216,11 +259,34 @@ def decide(candles, pip, min_checks=None):
 
 # ---------- Telegram ----------
 
+CLOSE_BUTTON = "Close all trades"
+
+
+def get_button_presses(offset):
+    """Read new messages sent to the bot. Only messages from YOUR chat count.
+    Returns (list of lower-cased texts, next offset to remember)."""
+    token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
+    fields = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+    if offset is not None:
+        fields["offset"] = offset
+    url = f"https://api.telegram.org/bot{token}/getUpdates?" + urllib.parse.urlencode(fields)
+    with urllib.request.urlopen(url, timeout=20) as r:
+        data = json.load(r)
+    texts, next_offset = [], offset
+    for u in data.get("result", []):
+        next_offset = u["update_id"] + 1
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) == str(chat):
+            texts.append((msg.get("text") or "").strip().lower())
+    return texts, next_offset
+
+
 def send(text):
     """Send a Telegram message. Numbers wrapped in <code>...</code> show in monospace,
     and tapping them in Telegram copies them."""
     token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
     url = f"https://api.telegram.org/bot{token}/sendMessage"
+    keyboard = json.dumps({"keyboard": [[{"text": CLOSE_BUTTON}]], "resize_keyboard": True, "is_persistent": True})
 
     def post(fields):
         body = urllib.parse.urlencode(fields).encode()
@@ -228,12 +294,12 @@ def send(text):
             r.read()
 
     try:
-        post({"chat_id": chat, "text": text, "parse_mode": "HTML"})
+        post({"chat_id": chat, "text": text, "parse_mode": "HTML", "reply_markup": keyboard})
     except urllib.error.HTTPError as e:
         if e.code != 400:
             raise
         # formatting was rejected: send the same message as plain text
-        post({"chat_id": chat, "text": re.sub(r"</?code>", "", text)})
+        post({"chat_id": chat, "text": re.sub(r"</?code>", "", text), "reply_markup": keyboard})
 
 
 def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
@@ -259,10 +325,14 @@ def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
 def build_result_message(trade, result):
     pair, side = trade["pair"], trade["side"].upper()
     dec = 3 if pair.endswith("JPY") else 5
+    pip = pip_size(pair)   # pips come from the trade's own prices, so older trades stay correct
+    tp_pips = round(abs(trade["tp"] - trade["entry"]) / pip, 1)
+    sl_pips = round(abs(trade["sl"] - trade["entry"]) / pip, 1)
+    tp_pips, sl_pips = _num(tp_pips), _num(sl_pips)
     if result == "TP":
-        head = f"✅ TP hit: {pair} {side} (+{TAKE_PROFIT_PIPS} pips)"
+        head = f"✅ TP hit: {pair} {side} (+{tp_pips} pips)"
     elif result == "SL":
-        head = f"❌ SL hit: {pair} {side} (-{STOP_LOSS_PIPS} pips)"
+        head = f"❌ SL hit: {pair} {side} (-{sl_pips} pips)"
     else:
         head = f"⏹ {pair} {side} reached neither TP nor SL in {MAX_HOURS_OPEN} hours - no longer tracking it"
     return (
@@ -285,11 +355,14 @@ def build_weekly_message(history, week_start, still_open):
     done = [h for h in history if datetime.fromisoformat(h["closed_at"]) >= week_start]
     won = sum(1 for h in done if h["result"] == "TP")
     lost = sum(1 for h in done if h["result"] == "SL")
-    expired = len(done) - won - lost
+    manual = sum(1 for h in done if h["result"] == "MANUAL")
+    expired = len(done) - won - lost - manual
     lines = ["📊 Weekly summary",
              f"Trades finished: {len(done)}",
              f"Won (TP): {won}",
              f"Lost (SL): {lost}"]
+    if manual:
+        lines.append(f"Closed by you: {manual}")
     if expired:
         lines.append(f"Expired (no TP or SL): {expired}")
     if still_open:
@@ -309,6 +382,27 @@ def main():
         except Exception as e:
             print(f"Telegram test failed: {e}")
             errors += 1
+
+    # 0) the "Close all trades" button
+    try:
+        texts, next_offset = get_button_presses(state.get("tg_offset"))
+        if next_offset != state.get("tg_offset"):
+            state["tg_offset"] = next_offset
+            changed = True
+        if any(t in (CLOSE_BUTTON.lower(), "/closeall") for t in texts):
+            count = len(open_trades)
+            for p, tr in list(open_trades.items()):
+                record_finish(state, p, tr["side"], "MANUAL", now)
+            open_trades.clear()
+            changed = True
+            if count:
+                send(f"🔄 Done. I stopped tracking {count} trade{'s' if count != 1 else ''}. "
+                     f"I'm looking for new setups again. (Close your real trades in MT5 yourself.)")
+            else:
+                send("🔄 I wasn't tracking any trade. I'm looking for new setups.")
+            print(f"Close all trades button pressed - stopped tracking {count}")
+    except Exception as e:
+        print(f"Could not read Telegram button presses - {e}")
 
     for pair in PAIRS:
         try:
@@ -331,9 +425,7 @@ def main():
                 send(build_result_message(trade, result))
                 print(f"{pair}: {result} - trade finished")
                 del open_trades[pair]
-                keep_from = now - timedelta(days=28)
-                state["history"] = [h for h in state["history"] if datetime.fromisoformat(h["closed_at"]) >= keep_from]
-                state["history"].append({"pair": pair, "side": trade["side"], "result": result, "closed_at": now.isoformat()})
+                record_finish(state, pair, trade["side"], result, now)
                 changed = True
 
             # 2) look for a new setup on this pair
@@ -383,8 +475,4 @@ def main():
 
     if changed:
         save_state(state)
-    sys.exit(1 if errors else 0)
-
-
-if __name__ == "__main__":
-    main()
+    sys.exit(1 if errors else 
