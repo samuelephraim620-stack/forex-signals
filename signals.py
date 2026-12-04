@@ -1,13 +1,26 @@
-"""Forex signal alerts: moving-average crossover confirmed by a trend line.
+"""Forex signal alerts for GBPUSD and EURUSD on the 15-minute chart.
 
-Runs on a schedule (GitHub Actions). It checks the latest finished 15-minute
-candle for each pair and sends a Telegram message when there is a BUY or SELL
-signal. It never places trades - you place them yourself.
+Runs on a schedule (GitHub Actions). Three checks each vote BUY, SELL or nothing
+on the candle that just closed:
+  1. crossover:  the 10 and 30 EMAs (exponential moving averages) cross
+  2. trend line: the line through the last 100 candles slopes up (buy) or down (sell)
+  3. candle:     it closes in that direction with a solid body
+An alert is sent when at least MIN_CHECKS checks agree and none vote the other
+way. To avoid repeats, it only alerts when the decision is new (different from
+the previous candle's). It never places trades - you place them yourself.
 
-Three checks must all agree before an alert is sent (15-minute chart only):
-  1. 10/30 moving-average crossover on the candle that just closed
-  2. a trend line over the last 100 candles sloping the same way
-  3. the signal candle closes in that direction with a solid body
+If any checks contradict each other (one votes buy, another votes sell), there is
+no alert at all.
+
+Trade tracking: after an alert, the bot follows that "virtual" trade (entry = the
+signal candle's close, with the stop-loss and take-profit shown in the alert). It
+messages you when TP or SL is hit, and sends no new alert for THAT PAIR until the
+trade has finished. The other pair keeps being watched. Open trades are remembered
+in state.json, which the workflow saves.
+
+MIN_CHECKS = 1 -> any single check can trigger an alert (most alerts)
+MIN_CHECKS = 2 -> two checks must agree
+MIN_CHECKS = 3 -> all three must agree (fewest alerts)
 
 Secrets (set in GitHub, never written in this file):
     TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
@@ -20,6 +33,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 PAIRS = ["GBPUSD", "EURUSD"]          # GBPUSD first (main pair)
+MIN_CHECKS = 1                        # how many of the 3 checks must agree (1, 2 or 3)
 INTERVAL_MIN = 15
 FAST_MA, SLOW_MA = 10, 30
 TREND_LOOKBACK = 100
@@ -29,6 +43,8 @@ CANDLE_MIN_BODY_PIPS = 1.0            # ...and at least this many pips
 STOP_LOSS_PIPS, TAKE_PROFIT_PIPS = 20, 40
 LOTS = 0.01
 MAX_AGE_MIN = 14                      # only alert on a candle that just closed
+MAX_HOURS_OPEN = 48                   # stop tracking a trade that hit neither TP nor SL
+STATE_FILE = "state.json"
 
 
 def pip_size(pair):
@@ -37,12 +53,12 @@ def pip_size(pair):
 
 # ---------- Prices ----------
 
-def fetch_candles(pair):
+def fetch_candles(pair, outputsize=None):
     """Return [(candle_start_utc, open, high, low, close), ...], oldest first."""
     query = urllib.parse.urlencode({
         "symbol": pair[:3] + "/" + pair[3:],
         "interval": "15min",
-        "outputsize": TREND_LOOKBACK + 20,
+        "outputsize": outputsize or MAX_HOURS_OPEN * 4 + 10,
         "timezone": "UTC",
         "order": "ASC",
         "apikey": os.environ["TWELVEDATA_API_KEY"],
@@ -65,16 +81,62 @@ def completed(candles, now):
     return [c for c in candles if c[0] <= cutoff]
 
 
-# ---------- Strategy: crossover confirmed by trend line ----------
+# ---------- Remembering the open trade ----------
 
-def sma(values, n, offset=0):
-    end = len(values) - offset
-    return sum(values[end - n:end]) / n
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            state = json.load(f)
+        if not isinstance(state.get("open"), dict) or "pair" in state["open"]:
+            state["open"] = {}
+        return state
+    except (OSError, ValueError):
+        return {"open": {}}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=1)
+
+
+def trade_result(trade, candles, now):
+    """'TP', 'SL', 'EXPIRED' or None for an open trade, from candles that started
+    after it opened. If one candle touches both levels, SL is assumed (cautious)."""
+    opened_at = datetime.fromisoformat(trade["opened_at"])
+    for start, o, h, l, c in candles:
+        if start < opened_at:
+            continue
+        if trade["side"] == "buy":
+            hit_sl, hit_tp = l <= trade["sl"], h >= trade["tp"]
+        else:
+            hit_sl, hit_tp = h >= trade["sl"], l <= trade["tp"]
+        if hit_sl:
+            return "SL"
+        if hit_tp:
+            return "TP"
+    if now - opened_at > timedelta(hours=MAX_HOURS_OPEN):
+        return "EXPIRED"
+    return None
+
+
+# ---------- The three checks ----------
+
+def ema_values(values, n):
+    """Exponential moving average, seeded with the simple average of the first n values.
+    Returns one value per candle from the n-th onwards."""
+    k = 2 / (n + 1)
+    e = sum(values[:n]) / n
+    out = [e]
+    for v in values[n:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
 
 
 def crossover(closes):
-    f_now, s_now = sma(closes, FAST_MA), sma(closes, SLOW_MA)
-    f_prev, s_prev = sma(closes, FAST_MA, 1), sma(closes, SLOW_MA, 1)
+    """'buy' / 'sell' when the fast EMA crosses the slow EMA on the last candle."""
+    f_prev, f_now = ema_values(closes, FAST_MA)[-2:]
+    s_prev, s_now = ema_values(closes, SLOW_MA)[-2:]
     if f_prev <= s_prev and f_now > s_now:
         return "buy"
     if f_prev >= s_prev and f_now < s_now:
@@ -92,27 +154,42 @@ def trend_slope(closes):
     return num / den
 
 
-def decide(closes, pip):
-    """Return (side or None, trend slope in pips per candle)."""
-    slope_pips = trend_slope(closes) / pip
-    side = crossover(closes)
-    if side == "buy" and slope_pips >= TREND_MIN_SLOPE_PIPS:
-        return "buy", slope_pips
-    if side == "sell" and slope_pips <= -TREND_MIN_SLOPE_PIPS:
-        return "sell", slope_pips
-    if side:
-        print(f"  skipped {side}: trend line ({slope_pips:+.2f} pips/candle) disagrees")
-    return None, slope_pips
-
-
 def candle_ok(side, o, h, l, c, pip):
-    """The signal candle must close in the signal's direction with a solid body.
+    """The candle must close in the side's direction with a solid body.
     Returns (ok, body as a share of the candle's range)."""
     rng, body = h - l, abs(c - o)
     ratio = body / rng if rng > 0 else 0.0
     right_way = c > o if side == "buy" else c < o
     ok = right_way and ratio >= CANDLE_MIN_BODY_RATIO and body / pip >= CANDLE_MIN_BODY_PIPS
     return ok, ratio
+
+
+def decide(candles, pip, min_checks=None):
+    """Votes of the three checks on the last candle.
+    Returns (side or None, votes, trend slope in pips/candle, body ratio)."""
+    min_checks = MIN_CHECKS if min_checks is None else min_checks
+    closes = [c[4] for c in candles]
+    _, o, h, l, c = candles[-1]
+    slope_pips = trend_slope(closes) / pip
+    if slope_pips >= TREND_MIN_SLOPE_PIPS:
+        trend = "buy"
+    elif slope_pips <= -TREND_MIN_SLOPE_PIPS:
+        trend = "sell"
+    else:
+        trend = None
+    candle, ratio = None, (abs(c - o) / (h - l) if h > l else 0.0)
+    for side in ("buy", "sell"):
+        if candle_ok(side, o, h, l, c, pip)[0]:
+            candle = side
+    votes = {"crossover": crossover(closes), "trend": trend, "candle": candle}
+    buys = sum(1 for v in votes.values() if v == "buy")
+    sells = sum(1 for v in votes.values() if v == "sell")
+    side = None
+    if buys >= min_checks and sells == 0:
+        side = "buy"
+    elif sells >= min_checks and buys == 0:
+        side = "sell"
+    return side, votes, slope_pips, ratio
 
 
 # ---------- Telegram ----------
@@ -124,27 +201,51 @@ def send(text):
         r.read()
 
 
-def build_message(pair, side, close, closed_at, slope_pips, body_ratio):
+def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
+    """Alert text. Votes: crossover = EMA crossover, trend = trend line, candle = candle strength."""
     pip = pip_size(pair)
     dec = 3 if pair.endswith("JPY") else 5
     sign = 1 if side == "buy" else -1
     sl = close - sign * STOP_LOSS_PIPS * pip
     tp = close + sign * TAKE_PROFIT_PIPS * pip
     icon = "🟢 BUY" if side == "buy" else "🔴 SELL"
+    agree = sum(1 for v in votes.values() if v == side)
+    mark = {k: ("✓" if v == side else "✗") for k, v in votes.items()}
     return (
-        f"{icon} {pair}\n"
+        f"{icon} {pair} ({agree} of 3 checks)\n"
         f"15m candle closed {closed_at:%H:%M} UTC\n"
         f"Entry about {close:.{dec}f} (use the live price)\n"
         f"Stop-loss {sl:.{dec}f} ({STOP_LOSS_PIPS} pips)\n"
         f"Take-profit {tp:.{dec}f} ({TAKE_PROFIT_PIPS} pips)\n"
         f"Size {LOTS} lots\n"
-        f"Trend line: {'up' if slope_pips > 0 else 'down'} ({slope_pips:+.2f} pips/candle)\n"
-        f"Signal candle: strong (body {body_ratio:.0%} of its range)"
+        f"EMA cross {mark['crossover']} | Trend line {mark['trend']} ({slope_pips:+.2f} pips/candle) | "
+        f"Candle {mark['candle']} (body {ratio:.0%})\n"
+        f"I'll message you when TP or SL is hit. No new {pair} alerts until then."
+    )
+
+
+def build_result_message(trade, result):
+    pair, side = trade["pair"], trade["side"].upper()
+    dec = 3 if pair.endswith("JPY") else 5
+    if result == "TP":
+        head = f"✅ TP hit: {pair} {side} (+{TAKE_PROFIT_PIPS} pips)"
+    elif result == "SL":
+        head = f"❌ SL hit: {pair} {side} (-{STOP_LOSS_PIPS} pips)"
+    else:
+        head = f"⏹ {pair} {side} reached neither TP nor SL in {MAX_HOURS_OPEN} hours - no longer tracking it"
+    return (
+        f"{head}\n"
+        f"Entry {trade['entry']:.{dec}f} | SL {trade['sl']:.{dec}f} | TP {trade['tp']:.{dec}f}\n"
+        f"Based on the alert's prices and 15m candles, so your real fills may differ. "
+        f"New {pair} alerts are open again."
     )
 
 
 def main():
     now = datetime.now(timezone.utc)
+    state = load_state()
+    open_trades = state["open"]          # pair -> trade being tracked
+    changed = False
     errors = 0
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         try:
@@ -152,10 +253,25 @@ def main():
         except Exception as e:
             print(f"Telegram test failed: {e}")
             errors += 1
+
     for pair in PAIRS:
         try:
             candles = completed(fetch_candles(pair), now)
-            if len(candles) < max(SLOW_MA + 1, TREND_LOOKBACK):
+
+            # 1) follow this pair's open trade, if any
+            trade = open_trades.get(pair)
+            if trade:
+                result = trade_result(trade, candles, now)
+                if not result:
+                    print(f"{pair}: tracking the open {trade['side']} - no TP or SL yet")
+                    continue  # no new alerts for this pair until it finishes
+                send(build_result_message(trade, result))
+                print(f"{pair}: {result} - trade finished")
+                del open_trades[pair]
+                changed = True
+
+            # 2) look for a new setup on this pair
+            if len(candles) < max(SLOW_MA + 2, TREND_LOOKBACK + 1):
                 print(f"{pair}: not enough price data yet")
                 continue
             start, o, h, l, close = candles[-1]
@@ -163,19 +279,30 @@ def main():
             if now - closed_at > timedelta(minutes=MAX_AGE_MIN):
                 print(f"{pair}: latest candle is old (market closed?) - nothing to check")
                 continue
-            side, slope_pips = decide([c[4] for c in candles], pip_size(pair))
-            if side:
-                strong, body_ratio = candle_ok(side, o, h, l, close, pip_size(pair))
-                if not strong:
-                    print(f"{pair}: {side} signal skipped - signal candle is weak (body {body_ratio:.0%} of range)")
-                    continue
-                send(build_message(pair, side, close, closed_at, slope_pips, body_ratio))
+            pip = pip_size(pair)
+            side, votes, slope_pips, ratio = decide(candles, pip)
+            prev_side = decide(candles[:-1], pip)[0]
+            if side and side != prev_side:
+                send(build_message(pair, side, close, closed_at, slope_pips, ratio, votes))
                 print(f"{pair}: sent {side.upper()} alert")
+                sign = 1 if side == "buy" else -1
+                open_trades[pair] = {
+                    "pair": pair, "side": side, "entry": close,
+                    "sl": close - sign * STOP_LOSS_PIPS * pip,
+                    "tp": close + sign * TAKE_PROFIT_PIPS * pip,
+                    "opened_at": closed_at.isoformat(),
+                }
+                changed = True
+            elif side:
+                print(f"{pair}: {side} still holds - already alerted on the previous candle")
             else:
-                print(f"{pair}: no signal (trend {slope_pips:+.2f} pips/candle)")
+                print(f"{pair}: no alert ({votes})")
         except Exception as e:
             print(f"{pair}: error - {e}")
             errors += 1
+
+    if changed:
+        save_state(state)
     sys.exit(1 if errors else 0)
 
 
