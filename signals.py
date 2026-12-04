@@ -1,42 +1,12 @@
-"""Forex signal alerts for GBPUSD and EURUSD on the 15-minute chart.
+"""Forex signal alerts (GBPUSD, EURUSD, 15-minute chart) sent to Telegram.
 
-Runs on a schedule (GitHub Actions). Three checks each vote BUY, SELL or nothing
-on the candle that just closed:
-  1. crossover:  the 10 and 30 EMAs (exponential moving averages) cross
-  2. trend line: the line through the last 100 candles slopes up (buy) or down (sell)
-  3. candle:     it closes in that direction with a solid body
-An alert is sent when at least MIN_CHECKS checks agree and none vote the other
-way. To avoid repeats, it only alerts when the decision is new (different from
-the previous candle's). It never places trades - you place them yourself.
-
-If any checks contradict each other (one votes buy, another votes sell), there is
-no alert at all.
-
-Trade tracking: after an alert, the bot follows that "virtual" trade (entry = the
-signal candle's close, with the stop-loss and take-profit shown in the alert). It
-messages you when TP or SL is hit, and sends no new alert for THAT PAIR until the
-trade has finished. The other pair keeps being watched. Open trades are remembered
-in state.json, which the workflow saves.
-
-Trend reversal: while a trade is open, if the trend line AND the EMAs both turn
-against it, you get one warning for that trade.
-
-Weekend summary: on Saturday (UTC) you get one message with the week's finished
-trades: how many, how many won (TP) and how many lost (SL).
-
-"Close all trades" button: a button sits at the bottom of your Telegram chat. After
-you close your trades in MT5, tap it. On its next check (within about 15 minutes)
-the bot stops tracking its open trades and goes back to looking for new setups.
-The button does NOT close anything in MT5 - you close your real trades yourself.
-
-Numbers you may want to change (stop-loss pips, take-profit pips, how many checks
-must agree) live in settings.json - edit that small file, not this one:
-  min_checks 1 -> any single check can trigger an alert (most alerts)
-  min_checks 2 -> two checks must agree
-  min_checks 3 -> all three must agree (fewest alerts)
-
-Secrets (set in GitHub, never written in this file):
-    TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Three checks vote buy/sell on each finished candle: EMA 10/30 crossover, trend
+line over 100 candles, candle strength. Any check can trigger an alert (see
+min_checks in settings.json) unless checks contradict each other. The bot tracks
+each alerted trade per pair, messages TP/SL hits, warns on a trend reversal,
+sends a Saturday summary, and obeys the "Close all trades" button (it does NOT
+close anything in MT5). It never places trades. State lives in state.json.
+Secrets: TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (set in GitHub).
 """
 import json
 import os
@@ -50,8 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 
 def load_settings():
-    """Read settings.json (next to this file). Falls back to the defaults below,
-    and says so in the log, if the file is missing or has a mistake."""
+    """Read settings.json; use the defaults (and say so in the log) if it is missing or wrong."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
     defaults = {"stop_loss_pips": 10, "take_profit_pips": 20, "min_checks": 1}
     try:
@@ -141,7 +110,7 @@ def load_state():
 
 
 def record_finish(state, pair, side, result, now):
-    """Remember a finished trade (TP, SL, EXPIRED or MANUAL) for the weekend summary."""
+    """Remember a finished trade (TP, SL, EXPIRED or MANUAL) for the summary."""
     keep_from = now - timedelta(days=28)
     state["history"] = [h for h in state["history"] if datetime.fromisoformat(h["closed_at"]) >= keep_from]
     state["history"].append({"pair": pair, "side": side, "result": result, "closed_at": now.isoformat()})
@@ -153,8 +122,7 @@ def save_state(state):
 
 
 def trade_result(trade, candles, now):
-    """'TP', 'SL', 'EXPIRED' or None for an open trade, from candles that started
-    after it opened. If one candle touches both levels, SL is assumed (cautious)."""
+    """'TP', 'SL', 'EXPIRED' or None. If one candle touches both levels, SL is assumed."""
     opened_at = datetime.fromisoformat(trade["opened_at"])
     for start, o, h, l, c in candles:
         if start < opened_at:
@@ -187,8 +155,7 @@ def trend_reversed(trade, candles, pip):
 # ---------- The three checks ----------
 
 def ema_values(values, n):
-    """Exponential moving average, seeded with the simple average of the first n values.
-    Returns one value per candle from the n-th onwards."""
+    """EMA seeded with the simple average of the first n values."""
     k = 2 / (n + 1)
     e = sum(values[:n]) / n
     out = [e]
@@ -220,8 +187,7 @@ def trend_slope(closes):
 
 
 def candle_ok(side, o, h, l, c, pip):
-    """The candle must close in the side's direction with a solid body.
-    Returns (ok, body as a share of the candle's range)."""
+    """Candle closes in the side's direction with a solid body. Returns (ok, body/range)."""
     rng, body = h - l, abs(c - o)
     ratio = body / rng if rng > 0 else 0.0
     right_way = c > o if side == "buy" else c < o
@@ -230,8 +196,7 @@ def candle_ok(side, o, h, l, c, pip):
 
 
 def decide(candles, pip, min_checks=None):
-    """Votes of the three checks on the last candle.
-    Returns (side or None, votes, trend slope in pips/candle, body ratio)."""
+    """Return (side or None, votes, trend slope in pips/candle, body ratio)."""
     min_checks = MIN_CHECKS if min_checks is None else min_checks
     closes = [c[4] for c in candles]
     _, o, h, l, c = candles[-1]
@@ -263,8 +228,7 @@ CLOSE_BUTTON = "Close all trades"
 
 
 def get_button_presses(offset):
-    """Read new messages sent to the bot. Only messages from YOUR chat count.
-    Returns (list of lower-cased texts, next offset to remember)."""
+    """Return (texts sent to the bot from YOUR chat, next offset to remember)."""
     token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
     fields = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
     if offset is not None:
@@ -282,8 +246,7 @@ def get_button_presses(offset):
 
 
 def send(text):
-    """Send a Telegram message. Numbers wrapped in <code>...</code> show in monospace,
-    and tapping them in Telegram copies them."""
+    """Send a Telegram message (<code> numbers copy when tapped)."""
     token, chat = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["TELEGRAM_CHAT_ID"]
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     keyboard = json.dumps({"keyboard": [[{"text": CLOSE_BUTTON}]], "resize_keyboard": True, "is_persistent": True})
@@ -303,7 +266,6 @@ def send(text):
 
 
 def build_message(pair, side, close, closed_at, slope_pips, ratio, votes):
-    """Alert text. Votes: crossover = EMA crossover, trend = trend line, candle = candle strength."""
     pip = pip_size(pair)
     dec = 3 if pair.endswith("JPY") else 5
     sign = 1 if side == "buy" else -1
@@ -459,7 +421,7 @@ def main():
             print(f"{pair}: error - {e}")
             errors += 1
 
-    # weekend summary: once, on Saturday or Sunday (UTC)
+    # weekend summary, once per week
     if now.weekday() >= 5:
         week_id = "%d-W%02d" % now.isocalendar()[:2]
         if state.get("last_summary") != week_id:
@@ -475,4 +437,8 @@ def main():
 
     if changed:
         save_state(state)
-    sys.exit(1 if errors else 
+    sys.exit(1 if errors else 0)
+
+
+if __name__ == "__main__":
+    main()
