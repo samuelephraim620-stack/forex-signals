@@ -1,0 +1,5 @@
+{
+  "stop_loss_pips": 10,
+  "take_profit_pips": 20,
+  "min_checks": 1
+}
