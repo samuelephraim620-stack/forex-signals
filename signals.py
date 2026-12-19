@@ -17,6 +17,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from extras import build_be_message, build_near_sl_message, market_open, trade_result
+
 
 
 def load_settings():
@@ -119,25 +121,6 @@ def record_finish(state, pair, side, result, now):
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=1)
-
-
-def trade_result(trade, candles, now):
-    """'TP', 'SL', 'EXPIRED' or None. If one candle touches both levels, SL is assumed."""
-    opened_at = datetime.fromisoformat(trade["opened_at"])
-    for start, o, h, l, c in candles:
-        if start < opened_at:
-            continue
-        if trade["side"] == "buy":
-            hit_sl, hit_tp = l <= trade["sl"], h >= trade["tp"]
-        else:
-            hit_sl, hit_tp = h >= trade["sl"], l <= trade["tp"]
-        if hit_sl:
-            return "SL"
-        if hit_tp:
-            return "TP"
-    if now - opened_at > timedelta(hours=MAX_HOURS_OPEN):
-        return "EXPIRED"
-    return None
 
 
 def trend_reversed(trade, candles, pip):
@@ -295,6 +278,8 @@ def build_result_message(trade, result):
         head = f"✅ TP hit: {pair} {side} (+{tp_pips} pips)"
     elif result == "SL":
         head = f"❌ SL hit: {pair} {side} (-{sl_pips} pips)"
+    elif result == "BE":
+        head = f"🔒 Break-even: {pair} {side} stopped at your entry (0 pips)"
     else:
         head = f"⏹ {pair} {side} reached neither TP nor SL in {MAX_HOURS_OPEN} hours - no longer tracking it"
     return (
@@ -318,11 +303,14 @@ def build_weekly_message(history, week_start, still_open):
     won = sum(1 for h in done if h["result"] == "TP")
     lost = sum(1 for h in done if h["result"] == "SL")
     manual = sum(1 for h in done if h["result"] == "MANUAL")
-    expired = len(done) - won - lost - manual
+    be = sum(1 for h in done if h["result"] == "BE")
+    expired = len(done) - won - lost - manual - be
     lines = ["📊 Weekly summary",
              f"Trades finished: {len(done)}",
              f"Won (TP): {won}",
              f"Lost (SL): {lost}"]
+    if be:
+        lines.append(f"Break-even: {be}")
     if manual:
         lines.append(f"Closed by you: {manual}")
     if expired:
@@ -373,8 +361,14 @@ def main():
             # 1) follow this pair's open trade, if any
             trade = open_trades.get(pair)
             if trade:
-                result = trade_result(trade, candles, now)
+                pip, dec = pip_size(pair), (3 if pair.endswith("JPY") else 5)
+                result, events = trade_result(trade, candles, now, pip, MAX_HOURS_OPEN, INTERVAL_MIN)
+                changed = changed or bool(events)
                 if not result:
+                    if "NEAR_SL" in events:
+                        send(build_near_sl_message(trade, dec))
+                    if "BE" in events:
+                        send(build_be_message(trade, dec))
                     fresh = bool(candles) and now - (candles[-1][0] + timedelta(minutes=INTERVAL_MIN)) <= timedelta(minutes=MAX_AGE_MIN)
                     if fresh and not trade.get("warned") and trend_reversed(trade, candles, pip_size(pair)):
                         send(build_reversal_message(trade))
@@ -390,7 +384,10 @@ def main():
                 record_finish(state, pair, trade["side"], result, now)
                 changed = True
 
-            # 2) look for a new setup on this pair
+            # 2) look for a new setup on this pair (never while forex is closed)
+            if not market_open(now):
+                print(f"{pair}: forex is closed - no new alerts")
+                continue
             if len(candles) < max(SLOW_MA + 2, TREND_LOOKBACK + 1):
                 print(f"{pair}: not enough price data yet")
                 continue
@@ -442,3 +439,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
