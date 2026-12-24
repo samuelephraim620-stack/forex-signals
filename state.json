@@ -1,16 +1,5 @@
 {
- "open": {
-  "EURUSD": {
-   "pair": "EURUSD",
-   "side": "sell",
-   "entry": 1.06925,
-   "sl": 1.07025,
-   "tp": 1.06725,
-   "opened_at": "2026-12-24T02:30:00+00:00",
-   "be_from": "2026-12-24T05:15:00+00:00",
-   "warned": true
-  }
- },
+ "open": {},
  "history": [
   {
    "pair": "GBPUSD",
@@ -533,6 +522,12 @@
    "side": "sell",
    "result": "BE",
    "closed_at": "2026-12-24T11:04:41.977148+00:00"
+  },
+  {
+   "pair": "EURUSD",
+   "side": "sell",
+   "result": "BE",
+   "closed_at": "2026-12-24T12:43:19.371986+00:00"
   }
  ],
  "last_summary": "2026-W51",
