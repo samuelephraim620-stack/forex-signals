@@ -1,5 +1,14 @@
 {
- "open": {},
+ "open": {
+  "GBPUSD": {
+   "pair": "GBPUSD",
+   "side": "sell",
+   "entry": 1.2784,
+   "sl": 1.2793999999999999,
+   "tp": 1.2764,
+   "opened_at": "2026-12-28T13:30:00+00:00"
+  }
+ },
  "history": [
   {
    "pair": "GBPUSD",
