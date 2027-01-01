@@ -1,5 +1,22 @@
 {
- "open": {},
+ "open": {
+  "GBPUSD": {
+   "pair": "GBPUSD",
+   "side": "sell",
+   "entry": 1.26697,
+   "sl": 1.2679699999999998,
+   "tp": 1.26497,
+   "opened_at": "2027-01-01T08:30:00+00:00"
+  },
+  "EURUSD": {
+   "pair": "EURUSD",
+   "side": "sell",
+   "entry": 1.054,
+   "sl": 1.055,
+   "tp": 1.052,
+   "opened_at": "2027-01-01T08:30:00+00:00"
+  }
+ },
  "history": [
   {
    "pair": "GBPUSD",
