@@ -1,15 +1,5 @@
 {
- "open": {
-  "GBPUSD": {
-   "pair": "GBPUSD",
-   "side": "sell",
-   "entry": 1.26664,
-   "sl": 1.2676399999999999,
-   "tp": 1.26464,
-   "opened_at": "2027-01-01T00:45:00+00:00",
-   "warned_sl": true
-  }
- },
+ "open": {},
  "history": [
   {
    "pair": "GBPUSD",
@@ -712,6 +702,12 @@
    "side": "sell",
    "result": "BE",
    "closed_at": "2027-01-01T00:45:30.392998+00:00"
+  },
+  {
+   "pair": "GBPUSD",
+   "side": "sell",
+   "result": "SL",
+   "closed_at": "2027-01-01T04:40:38.287049+00:00"
   }
  ],
  "last_summary": "2026-W52",
